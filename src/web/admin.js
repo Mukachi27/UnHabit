@@ -528,12 +528,26 @@
           <button type="button" class="btn btn-ghost" id="an-dl-xlsx">Скачать Excel (.xlsx)</button>
           <button type="button" class="btn btn-ghost" id="an-dl-csv-u">Скачать CSV (Люди)</button>
         </div>
+      <div class="panel" style="margin-top:14px;">
+        <h2 style="font-family:var(--font-display);font-size:17px;">Подключение Telegram-бота (для Vercel)</h2>
+        <p class="muted-small" style="margin-top:4px;">После первого деплоя на Vercel нажмите кнопку ниже — бот автоматически переключится на этот HTTPS-адрес и обновит кнопку меню Mini App.</p>
+        <div style="margin-top:12px;">
+          <button type="button" class="btn btn-primary" id="an-setup-webhook">Подключить Webhook бота</button>
+        </div>
       </div>
     `;
 
     host.querySelector("#an-dl-sqlite").addEventListener("click", () => downloadFile("/api/admin/export/sqlite", "unhabit-owner-db.sqlite"));
     host.querySelector("#an-dl-xlsx").addEventListener("click", () => downloadFile(`/api/admin/export/xlsx?include_demo=${state.includeDemo}`, "unhabit-owner-report.xlsx"));
     host.querySelector("#an-dl-csv-u").addEventListener("click", () => downloadFile(`/api/admin/export/csv?table=users&include_demo=${state.includeDemo}`, "unhabit-users.csv"));
+    host.querySelector("#an-setup-webhook").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/admin/setup-webhook", { method: "POST" });
+        showToast(`Webhook подключён: ${res.webapp_url}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
   }
 
   // --- Карточка пользователя (Drawer) ---

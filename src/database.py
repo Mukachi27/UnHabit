@@ -82,6 +82,13 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     FOREIGN KEY(tg_id) REFERENCES users(tg_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS bot_fsm_states (
+    fsm_key TEXT PRIMARY KEY,
+    state TEXT,
+    data TEXT DEFAULT '{}',
+    updated_at TEXT DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_checkins_user_date ON checkins(tg_id, date);
 CREATE INDEX IF NOT EXISTS idx_penalties_user_status ON penalties(tg_id, status);
 """
@@ -148,6 +155,14 @@ SCHEMA_STATEMENTS_POSTGRES: list[str] = [
         advice_id TEXT NOT NULL,
         created_at TEXT DEFAULT '',
         PRIMARY KEY (tg_id, advice_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bot_fsm_states (
+        fsm_key TEXT PRIMARY KEY,
+        state TEXT,
+        data TEXT DEFAULT '{}',
+        updated_at TEXT DEFAULT ''
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_checkins_user_date ON checkins(tg_id, date)",
@@ -224,6 +239,8 @@ class Database:
         self._on_real_change: Callable[[], Awaitable[None]] | None = None
         self._reminder_cache: list[dict[str, Any]] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._initialized = False
+        self._init_lock = asyncio.Lock()
 
     def set_on_real_change(self, callback: Callable[[], Awaitable[None]] | None) -> None:
         self._on_real_change = callback
@@ -299,6 +316,14 @@ class Database:
                 await conn.commit()
             finally:
                 await conn.close()
+        self._initialized = True
+
+    async def ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        async with self._init_lock:
+            if not self._initialized:
+                await self.init()
 
     async def get_or_create_user(
         self,
@@ -917,5 +942,51 @@ class Database:
                 ON CONFLICT (tg_id, advice_id) DO NOTHING
                 """,
                 (tg_id, now),
+            )
+            await s.commit()
+
+    # --- Персистентное FSM-хранилище бота (для Vercel / serverless) ---
+    async def get_fsm_state(self, fsm_key: str) -> str | None:
+        async with self._session() as s:
+            row = await s.fetchone("SELECT state FROM bot_fsm_states WHERE fsm_key = ?", (fsm_key,))
+            if not row:
+                return None
+            return row.get("state")
+
+    async def set_fsm_state(self, fsm_key: str, state: str | None) -> None:
+        now = _now_iso()
+        async with self._session() as s:
+            await s.execute(
+                """
+                INSERT INTO bot_fsm_states (fsm_key, state, data, updated_at)
+                VALUES (?, ?, '{}', ?)
+                ON CONFLICT (fsm_key) DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+                """,
+                (fsm_key, state, now),
+            )
+            await s.commit()
+
+    async def get_fsm_data(self, fsm_key: str) -> dict[str, Any]:
+        async with self._session() as s:
+            row = await s.fetchone("SELECT data FROM bot_fsm_states WHERE fsm_key = ?", (fsm_key,))
+            if not row or not row.get("data"):
+                return {}
+            try:
+                parsed = json.loads(row["data"])
+                return parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+
+    async def set_fsm_data(self, fsm_key: str, data: dict[str, Any]) -> None:
+        now = _now_iso()
+        encoded = json.dumps(data, ensure_ascii=False)
+        async with self._session() as s:
+            await s.execute(
+                """
+                INSERT INTO bot_fsm_states (fsm_key, state, data, updated_at)
+                VALUES (?, NULL, ?, ?)
+                ON CONFLICT (fsm_key) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
+                """,
+                (fsm_key, encoded, now),
             )
             await s.commit()

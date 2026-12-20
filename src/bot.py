@@ -14,7 +14,6 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
     BufferedInputFile,
@@ -26,6 +25,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
+from .bot_storage import DatabaseFSMStorage
 from .content import (
     ADVICE_LIBRARY,
     HABIT_NAMES,
@@ -130,7 +130,7 @@ def create_bot_and_dispatcher(
         token=bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=DatabaseFSMStorage(db))
     router = Router()
 
     def _is_admin(tg_id: int | None) -> bool:
@@ -729,56 +729,85 @@ async def configure_bot_menu(bot: Bot, webapp_url: str) -> None:
         logger.warning("Не удалось настроить меню бота: %s", exc)
 
 
+def _is_reminder_due(now_mins: int, target_mins: int, window_minutes: int) -> bool:
+    if window_minutes <= 2:
+        return abs(now_mins - target_mins) <= window_minutes
+    delta = (now_mins - target_mins) % 1440
+    return 0 <= delta < window_minutes
+
+
+async def run_reminders_once(
+    bot: Bot,
+    db: Database,
+    webapp_url: str,
+    window_minutes: int = 2,
+    use_cache: bool = True,
+) -> dict[str, int]:
+    """Один проход проверки расписания напоминаний (подходит и для polling-цикла, и для serverless cron)."""
+    checked = 0
+    sent = 0
+    skipped = 0
+    users = await (db.get_users_for_reminder_cached() if use_cache else db.get_users_for_reminder())
+    for user in users:
+        checked += 1
+        tz = int(user.get("tz_offset") if user.get("tz_offset") is not None else 3)
+        local_now = user_local_now(tz)
+        today_str = local_now.date().isoformat()
+
+        if user.get("last_reminded_date") == today_str:
+            skipped += 1
+            continue
+
+        rem_time = str(user.get("reminder_time") or "21:00")
+        if not TIME_RE.match(rem_time):
+            skipped += 1
+            continue
+        target_h, target_m = map(int, rem_time.split(":"))
+        now_mins = local_now.hour * 60 + local_now.minute
+        target_mins = target_h * 60 + target_m
+        if not _is_reminder_due(now_mins, target_mins, window_minutes):
+            skipped += 1
+            continue
+
+        existing = await db.get_checkin_by_date(user["tg_id"], today_str)
+        if existing is not None:
+            await db.mark_reminded(user["tg_id"], today_str)
+            skipped += 1
+            continue
+
+        name = html.escape(user.get("name") or "друг")
+        habit = html.escape(user.get("habit_name") or "привычки")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [_webapp_button(webapp_url, "Отметиться в UnHabit")],
+                [
+                    InlineKeyboardButton(text="✅ Чистый день", callback_data="ci_status:clean"),
+                    InlineKeyboardButton(text="⚠️ Был срыв", callback_data="ci_status:relapse"),
+                ],
+            ]
+        )
+        try:
+            await bot.send_message(
+                chat_id=user["tg_id"],
+                text=(
+                    f"Привет, <b>{name}</b>! Пора коротко отметиться за сегодня.\n"
+                    f"Как прошёл день без <i>{habit}</i> и какое сейчас настроение?"
+                ),
+                reply_markup=kb,
+            )
+            await db.mark_reminded(user["tg_id"], today_str)
+            sent += 1
+        except Exception as exc:
+            logger.warning("Не удалось отправить напоминание %s: %s", user["tg_id"], exc)
+
+    return {"checked": checked, "sent": sent, "skipped": skipped}
+
+
 async def reminder_loop(bot: Bot, db: Database, webapp_url: str, stop_event: asyncio.Event) -> None:
     """Проверяет расписание каждые 30 секунд и отправляет ежедневные напоминания."""
     while not stop_event.is_set():
         try:
-            users = await db.get_users_for_reminder_cached()
-            for user in users:
-                tz = int(user.get("tz_offset") if user.get("tz_offset") is not None else 3)
-                local_now = user_local_now(tz)
-                today_str = local_now.date().isoformat()
-
-                if user.get("last_reminded_date") == today_str:
-                    continue
-
-                rem_time = str(user.get("reminder_time") or "21:00")
-                if not TIME_RE.match(rem_time):
-                    continue
-                target_h, target_m = map(int, rem_time.split(":"))
-                now_mins = local_now.hour * 60 + local_now.minute
-                target_mins = target_h * 60 + target_m
-                if abs(now_mins - target_mins) > 2:
-                    continue
-
-                existing = await db.get_checkin_by_date(user["tg_id"], today_str)
-                if existing is not None:
-                    await db.mark_reminded(user["tg_id"], today_str)
-                    continue
-
-                name = html.escape(user.get("name") or "друг")
-                habit = html.escape(user.get("habit_name") or "привычки")
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [_webapp_button(webapp_url, "Отметиться в UnHabit")],
-                        [
-                            InlineKeyboardButton(text="✅ Чистый день", callback_data="ci_status:clean"),
-                            InlineKeyboardButton(text="⚠️ Был срыв", callback_data="ci_status:relapse"),
-                        ],
-                    ]
-                )
-                try:
-                    await bot.send_message(
-                        chat_id=user["tg_id"],
-                        text=(
-                            f"Привет, <b>{name}</b>! Пора коротко отметиться за сегодня.\n"
-                            f"Как прошёл день без <i>{habit}</i> и какое сейчас настроение?"
-                        ),
-                        reply_markup=kb,
-                    )
-                    await db.mark_reminded(user["tg_id"], today_str)
-                except Exception as exc:
-                    logger.warning("Не удалось отправить напоминание %s: %s", user["tg_id"], exc)
+            await run_reminders_once(bot, db, webapp_url, window_minutes=2, use_cache=True)
         except Exception as exc:
             logger.exception("Ошибка в reminder_loop: %s", exc)
 

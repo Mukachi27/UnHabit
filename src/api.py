@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import calendar
+import hmac
+import os
 import re
 from collections import Counter
 from datetime import date, timedelta
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from aiogram import Bot
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .auth import AdminActor, AuthError, AuthUser, resolve_auth_user, verify_admin_access
+from .bot import configure_bot_menu, create_bot_and_dispatcher, run_reminders_once
 from .config import Settings
 from .content import (
     ADVICE_CATEGORIES,
@@ -120,8 +126,15 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(title="UnHabit API", version="1.0.0", docs_url=None, redoc_url=None)
     owner_database = owner_db or OwnerDatabase(settings.owner_db_path)
-    if not db.has_on_real_change():
+    # На Vercel serverless не запускаем фоновый sync (owner_db.sqlite собирается по запросу экспорта)
+    if not os.getenv("VERCEL") and not db.has_on_real_change():
         db.set_on_real_change(lambda: owner_database.sync_from_main(db))  # type: ignore[arg-type,return-value]
+
+    @app.middleware("http")
+    async def ensure_db_middleware(request: Request, call_next):
+        if not request.url.path.startswith("/static") and request.url.path != "/health":
+            await db.ensure_initialized()
+        return await call_next(request)
 
     async def get_admin(
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
@@ -198,6 +211,94 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "bot": "UnHabit"}
+
+    # --- Telegram Webhook и Serverless Cron (для бесплатного хостинга на Vercel) ---
+    @app.post("/api/telegram/webhook")
+    async def api_telegram_webhook(
+        request: Request,
+        x_secret: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
+    ) -> dict[str, Any]:
+        if not settings.bot_token:
+            raise HTTPException(status_code=503, detail="BOT_TOKEN не настроен")
+        if not settings.webhook_secret or not x_secret or not hmac.compare_digest(x_secret, settings.webhook_secret):
+            raise HTTPException(status_code=403, detail="Неверный secret token webhook")
+
+        update_dict = await request.json()
+        await db.ensure_initialized()
+        bot, dp = create_bot_and_dispatcher(
+            settings.bot_token,
+            settings.webapp_url,
+            db,
+            admin_tg_ids=settings.admin_tg_ids,
+            owner_db=owner_database,
+        )
+        try:
+            await dp.feed_raw_update(bot, update_dict)
+        finally:
+            await bot.session.close()
+        return {"ok": True}
+
+    @app.api_route("/api/cron/reminders", methods=["GET", "POST"])
+    async def api_cron_reminders(
+        secret: str | None = Query(default=None),
+        x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    ) -> dict[str, Any]:
+        expected = settings.cron_secret or settings.admin_token
+        provided = (x_cron_secret or secret or "").strip()
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Неверный ключ cron")
+        if not settings.bot_token:
+            raise HTTPException(status_code=503, detail="BOT_TOKEN не настроен")
+
+        await db.ensure_initialized()
+        bot = Bot(
+            token=settings.bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+        try:
+            summary = await run_reminders_once(
+                bot,
+                db,
+                settings.webapp_url,
+                window_minutes=30,
+                use_cache=False,
+            )
+        finally:
+            await bot.session.close()
+        return {"ok": True, **summary}
+
+    @app.post("/api/admin/setup-webhook")
+    async def api_admin_setup_webhook(
+        request: Request,
+        _actor: AdminActor = Depends(get_admin),
+    ) -> dict[str, Any]:
+        if not settings.bot_token:
+            raise HTTPException(status_code=503, detail="BOT_TOKEN не настроен")
+
+        req_base = str(request.base_url).rstrip("/")
+        # На Vercel/HTTPS предпочитаем актуальный хост запроса, если он публичный HTTPS
+        if req_base.startswith("https://"):
+            base_url = req_base
+        else:
+            base_url = settings.webapp_url
+        if not base_url.startswith("https://"):
+            raise HTTPException(status_code=400, detail="Для Telegram Webhook требуется публичный HTTPS-адрес")
+
+        webhook_url = f"{base_url}/api/telegram/webhook"
+        bot = Bot(
+            token=settings.bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+        try:
+            await bot.set_webhook(
+                url=webhook_url,
+                secret_token=settings.webhook_secret,
+                drop_pending_updates=False,
+            )
+            await configure_bot_menu(bot, base_url)
+        finally:
+            await bot.session.close()
+        return {"ok": True, "webhook_url": webhook_url, "webapp_url": base_url}
 
     @app.get("/api/bootstrap")
     async def api_bootstrap(auth_user: AuthUser = Depends(get_auth_user)) -> dict[str, Any]:
