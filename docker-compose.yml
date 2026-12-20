@@ -1,0 +1,11 @@
+services:
+  unhabit:
+    build: .
+    container_name: unhabit
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8766:8766"
+    volumes:
+      - ./data:/app/data

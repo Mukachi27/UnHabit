@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="theme-color" content="#F6F4EF" />
+  <title>UnHabit — путь без вредных привычек</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Onest:wght@500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body data-theme="light">
+  <div class="app-shell">
+    <div id="demo-banner" class="demo-banner hidden">
+      <div class="demo-banner__text">
+        <span class="demo-dot"></span>
+        <span>Предпросмотр в браузере</span>
+      </div>
+      <button id="demo-seed-btn" type="button" class="demo-banner__btn">Загрузить 20 демо-дней</button>
+    </div>
+
+    <main id="app-root" class="app-root">
+      <div class="boot-loader">
+        <div class="boot-ring"></div>
+        <span>Загружаем UnHabit…</span>
+      </div>
+    </main>
+
+    <nav id="tab-bar" class="tab-bar hidden" aria-label="Навигация">
+      <button type="button" class="tab-item active" data-tab="today">
+        <span class="tab-icon" data-icon="sun"></span>
+        <span>Сегодня</span>
+      </button>
+      <button type="button" class="tab-item" data-tab="calendar">
+        <span class="tab-icon" data-icon="calendar"></span>
+        <span>Календарь</span>
+      </button>
+      <button type="button" class="tab-item" data-tab="advice">
+        <span class="tab-icon" data-icon="sparkles"></span>
+        <span>Советы</span>
+      </button>
+      <button type="button" class="tab-item" data-tab="profile">
+        <span class="tab-icon" data-icon="user"></span>
+        <span>Профиль</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Модальная шторка (отметка дня, детали дня, редактирование профиля) -->
+  <div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+    <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-title" class="sheet-title"></h2>
+        <button id="sheet-close" type="button" class="icon-btn" aria-label="Закрыть"></button>
+      </div>
+      <div id="sheet-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- SOS-оверлей с дыхательным циклом 4-7-8 -->
+  <div id="sos-overlay" class="sos-overlay hidden" role="dialog" aria-modal="true" aria-label="SOS-режим">
+    <div class="sos-inner">
+      <div class="sos-top">
+        <div>
+          <p class="eyebrow">Экстренная пауза</p>
+          <h2 class="sos-heading">Переждём волну тяги</h2>
+        </div>
+        <button id="sos-close" type="button" class="icon-btn" aria-label="Закрыть SOS"></button>
+      </div>
+
+      <div class="breath-stage">
+        <div id="breath-circle" class="breath-circle">
+          <div class="breath-core">
+            <span id="breath-phase" class="breath-phase">Готовы</span>
+            <span id="breath-count" class="breath-count mono">4–7–8</span>
+          </div>
+        </div>
+        <p id="breath-hint" class="breath-hint">Нажмите «Начать», чтобы синхронизировать дыхание. Три спокойных цикла снижают импульс.</p>
+        <div class="sos-timer-row">
+          <span class="muted-small">Сёрфинг тяги</span>
+          <span id="sos-countdown" class="mono sos-countdown">03:00</span>
+        </div>
+        <div class="sos-actions">
+          <button id="sos-toggle-btn" type="button" class="btn btn-primary">Начать дыхание</button>
+          <button id="sos-reset-btn" type="button" class="btn btn-ghost">Сбросить</button>
+        </div>
+      </div>
+
+      <div id="sos-motivation" class="sos-card hidden"></div>
+
+      <div class="sos-card">
+        <div class="sos-card__title">Быстрая проверка HALT</div>
+        <p class="muted-small">Отметьте, чего на самом деле сейчас не хватает — часто это не привычка:</p>
+        <div class="halt-grid" id="halt-grid">
+          <button type="button" class="halt-chip" data-halt="h">Голод / вода</button>
+          <button type="button" class="halt-chip" data-halt="a">Раздражение</button>
+          <button type="button" class="halt-chip" data-halt="l">Одиночество</button>
+          <button type="button" class="halt-chip" data-halt="t">Усталость</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Тост-уведомления -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/icons.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
