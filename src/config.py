@@ -66,17 +66,23 @@ def get_settings() -> Settings:
     if not owner_db_path.is_absolute():
         owner_db_path = (BASE_DIR / owner_db_path).resolve()
 
+    space_host = os.getenv("SPACE_HOST", "").strip()
+    hf_url = f"https://{space_host}" if space_host else ""
     webapp_url = (
         os.getenv("WEBAPP_URL", "").strip()
         or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        or hf_url
         or "https://unhabit.edlsss.claude-hub.ru"
     ).rstrip("/")
+
+    default_port = "7860" if os.getenv("SPACE_ID") else "8766"
+    port = int(os.getenv("PORT", "").strip() or default_port)
 
     return Settings(
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
         webapp_url=webapp_url,
         host=os.getenv("HOST", "0.0.0.0").strip(),
-        port=int(os.getenv("PORT", "8766")),
+        port=port,
         db_path=db_path,
         allow_browser_demo=_to_bool(os.getenv("ALLOW_BROWSER_DEMO"), default=True),
         web_dir=Path(__file__).resolve().parent / "web",

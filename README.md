@@ -1,3 +1,13 @@
+---
+title: UnHabit
+emoji: 🌿
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # UnHabit — Telegram-бот и Mini App для отказа от вредных привычек
 
 Полностью бесплатный (**0 ₽ за API**) сервис на базе **Python (aiogram 3 + FastAPI + SQLite)** и **Telegram Mini App** без платных нейросетей и сторонних ключей.

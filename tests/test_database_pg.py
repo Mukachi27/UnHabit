@@ -37,6 +37,15 @@ def test_config_normalization_and_render_url(monkeypatch: pytest.MonkeyPatch) ->
     assert settings.database_url == "postgresql://neon_user:secret@ep-test.neon.tech/unhabit"
     assert settings.webapp_url == "https://unhabit-test.onrender.com"
 
+    # Проверка авто-настроек для Hugging Face Spaces
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "")
+    monkeypatch.setenv("SPACE_ID", "Mukachi27/UnHabit")
+    monkeypatch.setenv("SPACE_HOST", "mukachi27-unhabit.hf.space")
+    monkeypatch.delenv("PORT", raising=False)
+    hf_settings = get_settings()
+    assert hf_settings.port == 7860
+    assert hf_settings.webapp_url == "https://mukachi27-unhabit.hf.space"
+
 
 def test_reminder_cache_avoids_repeated_db_queries(tmp_path: Path) -> None:
     async def _run() -> None:
