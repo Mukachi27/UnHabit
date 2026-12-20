@@ -63,6 +63,9 @@ UnHabit/
    ```
    Сервер поднимется на `http://0.0.0.0:8766` (`/health` для проверки состояния). В продакшене проксируйте порт `8766` через Caddy / Nginx с HTTPS и укажите домен в `WEBAPP_URL` — при запуске бот сам настроит кнопку меню WebApp и список команд.
 
+## Бесплатный деплой 24/7 (Render + Neon + UptimeRobot)
+Проект готов к запуску за **0 ₽** без карты и без покупки домена (PostgreSQL в облаке, готовый HTTPS, авто-деплой из GitHub через `render.yaml`). Пошаговая инструкция: [docs/deploy-free.md](docs/deploy-free.md).
+
 ## Запуск через Docker
 ```bash
 cp .env.example .env

@@ -33,6 +33,13 @@ def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
     return tuple(result)
 
 
+def normalize_database_url(raw_url: str | None) -> str:
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
+
 @dataclass(frozen=True)
 class Settings:
     bot_token: str
@@ -45,6 +52,7 @@ class Settings:
     owner_db_path: Path = BASE_DIR / "data" / "owner_db.sqlite"
     admin_tg_ids: tuple[int, ...] = ()
     admin_token: str = ""
+    database_url: str = ""
 
 
 def get_settings() -> Settings:
@@ -58,9 +66,15 @@ def get_settings() -> Settings:
     if not owner_db_path.is_absolute():
         owner_db_path = (BASE_DIR / owner_db_path).resolve()
 
+    webapp_url = (
+        os.getenv("WEBAPP_URL", "").strip()
+        or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        or "https://unhabit.edlsss.claude-hub.ru"
+    ).rstrip("/")
+
     return Settings(
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
-        webapp_url=os.getenv("WEBAPP_URL", "https://unhabit.edlsss.claude-hub.ru").strip().rstrip("/"),
+        webapp_url=webapp_url,
         host=os.getenv("HOST", "0.0.0.0").strip(),
         port=int(os.getenv("PORT", "8766")),
         db_path=db_path,
@@ -69,4 +83,5 @@ def get_settings() -> Settings:
         owner_db_path=owner_db_path,
         admin_tg_ids=_parse_int_tuple(os.getenv("ADMIN_TG_IDS")),
         admin_token=os.getenv("ADMIN_TOKEN", "").strip(),
+        database_url=normalize_database_url(os.getenv("DATABASE_URL")),
     )

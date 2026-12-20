@@ -733,7 +733,7 @@ async def reminder_loop(bot: Bot, db: Database, webapp_url: str, stop_event: asy
     """Проверяет расписание каждые 30 секунд и отправляет ежедневные напоминания."""
     while not stop_event.is_set():
         try:
-            users = await db.get_users_for_reminder()
+            users = await db.get_users_for_reminder_cached()
             for user in users:
                 tz = int(user.get("tz_offset") if user.get("tz_offset") is not None else 3)
                 local_now = user_local_now(tz)

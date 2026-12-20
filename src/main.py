@@ -64,9 +64,10 @@ async def _run_bot_with_retry(
 
 async def main() -> None:
     settings = get_settings()
-    db = Database(settings.db_path)
+    db = Database(settings.db_path, database_url=settings.database_url)
     await db.init()
-    logger.info("База данных SQLite готова: %s", settings.db_path)
+    db_mode = "PostgreSQL (cloud)" if db.is_postgres else f"SQLite ({settings.db_path})"
+    logger.info("База данных готова: %s", db_mode)
 
     owner_db = OwnerDatabase(settings.owner_db_path)
     sync_info = await owner_db.sync_from_main(db)

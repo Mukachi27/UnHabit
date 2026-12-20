@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: unhabit
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_TG_IDS
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: ALLOW_BROWSER_DEMO
+        value: "false"
