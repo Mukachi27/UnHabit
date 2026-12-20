@@ -1,4 +1,4 @@
-"""Точка входа: одновременно запускает FastAPI (Mini App + API), polling бота и напоминания."""
+"""Точка входа: одновременно запускает FastAPI (Mini App + API + /admin), polling бота и напоминания."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from .api import create_app
 from .bot import configure_bot_menu, create_bot_and_dispatcher, reminder_loop
 from .config import get_settings
 from .database import Database
+from .owner_db import OwnerDatabase
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,10 +25,18 @@ async def _run_bot_with_retry(
     bot_token: str,
     webapp_url: str,
     db: Database,
+    owner_db: OwnerDatabase,
+    admin_tg_ids: tuple[int, ...],
     stop_event: asyncio.Event,
 ) -> None:
     while not stop_event.is_set():
-        bot, dp = create_bot_and_dispatcher(bot_token, webapp_url, db)
+        bot, dp = create_bot_and_dispatcher(
+            bot_token,
+            webapp_url,
+            db,
+            admin_tg_ids=admin_tg_ids,
+            owner_db=owner_db,
+        )
         rem_task: asyncio.Task[None] | None = None
         try:
             me = await bot.get_me()
@@ -59,7 +68,17 @@ async def main() -> None:
     await db.init()
     logger.info("База данных SQLite готова: %s", settings.db_path)
 
-    app = create_app(settings, db)
+    owner_db = OwnerDatabase(settings.owner_db_path)
+    sync_info = await owner_db.sync_from_main(db)
+    db.set_on_real_change(lambda: owner_db.sync_from_main(db))  # type: ignore[arg-type,return-value]
+    logger.info(
+        "База владельца синхронизирована: %s (пользователей: %s, отметок: %s)",
+        settings.owner_db_path,
+        sync_info["users_count"],
+        sync_info["checkins_count"],
+    )
+
+    app = create_app(settings, db, owner_db=owner_db)
     uv_config = uvicorn.Config(
         app=app,
         host=settings.host,
@@ -81,7 +100,14 @@ async def main() -> None:
     if settings.bot_token:
         tasks.append(
             asyncio.create_task(
-                _run_bot_with_retry(settings.bot_token, settings.webapp_url, db, stop_event)
+                _run_bot_with_retry(
+                    settings.bot_token,
+                    settings.webapp_url,
+                    db,
+                    owner_db,
+                    settings.admin_tg_ids,
+                    stop_event,
+                )
             )
         )
     else:

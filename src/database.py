@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 from calendar import monthrange
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,8 @@ import aiosqlite
 
 from .content import HABIT_NAMES, pick_penalty_for_user
 from .stats import user_today
+
+logger = logging.getLogger("unhabit.db")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -114,6 +118,20 @@ def _serialize_checkin(row: aiosqlite.Row) -> dict[str, Any]:
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
+        self._on_real_change: Callable[[], Awaitable[None]] | None = None
+
+    def set_on_real_change(self, callback: Callable[[], Awaitable[None]] | None) -> None:
+        self._on_real_change = callback
+
+    def has_on_real_change(self) -> bool:
+        return self._on_real_change is not None
+
+    async def _notify_real_change(self, tg_id: int) -> None:
+        if tg_id > 0 and self._on_real_change is not None:
+            try:
+                await self._on_real_change()
+            except Exception as exc:
+                logger.warning("Не удалось синхронизировать базу владельца: %s", exc)
 
     async def _connect(self) -> aiosqlite.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +157,7 @@ class Database:
     ) -> dict[str, Any]:
         now = _now_iso()
         month = _month_key(3)
+        created_new = False
         conn = await self._connect()
         try:
             cur = await conn.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
@@ -154,6 +173,7 @@ class Database:
                     (tg_id, username or "", first_name or "", month, now, now),
                 )
                 await conn.commit()
+                created_new = True
                 cur = await conn.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
                 row = await cur.fetchone()
             else:
@@ -177,9 +197,12 @@ class Database:
                     cur = await conn.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
                     row = await cur.fetchone()
             assert row is not None
-            return _serialize_user(row)
+            user_res = _serialize_user(row)
         finally:
             await conn.close()
+        if created_new:
+            await self._notify_real_change(tg_id)
+        return user_res
 
     async def get_user(self, tg_id: int) -> dict[str, Any] | None:
         conn = await self._connect()
@@ -239,6 +262,7 @@ class Database:
                 await conn.commit()
             finally:
                 await conn.close()
+            await self._notify_real_change(tg_id)
 
         return await self.get_or_create_user(tg_id)
 
@@ -371,9 +395,11 @@ class Database:
             )
             saved_row = await cur_res.fetchone()
             assert saved_row is not None
-            return _serialize_checkin(saved_row), created_penalty
+            saved_res = _serialize_checkin(saved_row)
         finally:
             await conn.close()
+        await self._notify_real_change(tg_id)
+        return saved_res, created_penalty
 
     async def get_checkin_by_date(self, tg_id: int, checkin_date: str) -> dict[str, Any] | None:
         conn = await self._connect()
@@ -477,9 +503,12 @@ class Database:
             await conn.commit()
             cur = await conn.execute("SELECT * FROM penalties WHERE id = ?", (penalty_id,))
             updated = await cur.fetchone()
-            return dict(updated) if updated else None
+            updated_res = dict(updated) if updated else None
         finally:
             await conn.close()
+        if updated_res is not None:
+            await self._notify_real_change(tg_id)
+        return updated_res
 
     async def get_bookmarks(self, tg_id: int) -> list[str]:
         conn = await self._connect()
@@ -565,6 +594,7 @@ class Database:
             await conn.commit()
         finally:
             await conn.close()
+        await self._notify_real_change(tg_id)
 
     async def export_user_data(self, tg_id: int) -> dict[str, Any]:
         user = await self.get_or_create_user(tg_id)
@@ -579,6 +609,96 @@ class Database:
             "penalties": penalties,
             "bookmarks": bookmarks,
         }
+
+    async def get_all_users(self, include_demo: bool = False) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            if include_demo:
+                cur = await conn.execute("SELECT * FROM users ORDER BY created_at DESC")
+            else:
+                cur = await conn.execute("SELECT * FROM users WHERE tg_id > 0 ORDER BY created_at DESC")
+            return [_serialize_user(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    async def get_all_checkins_admin(
+        self,
+        include_demo: bool = False,
+        tg_id: int | None = None,
+        status: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        q: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if not include_demo:
+            where.append("c.tg_id > 0")
+        if tg_id is not None:
+            where.append("c.tg_id = ?")
+            params.append(int(tg_id))
+        if status in ("clean", "relapse"):
+            where.append("c.status = ?")
+            params.append(status)
+        if date_from:
+            where.append("c.date >= ?")
+            params.append(date_from)
+        if date_to:
+            where.append("c.date <= ?")
+            params.append(date_to)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            where.append("(c.note LIKE ? OR c.trigger LIKE ? OR u.name LIKE ? OR u.username LIKE ? OR u.habit_name LIKE ?)")
+            params.extend([like, like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        sql = f"""
+            SELECT c.*, u.username, u.name AS user_name, u.habit_name
+            FROM checkins c
+            LEFT JOIN users u ON u.tg_id = c.tg_id
+            {where_sql}
+            ORDER BY c.date DESC, c.updated_at DESC, c.id DESC
+            LIMIT ?
+        """
+        params.append(max(1, min(int(limit), 100000)))
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(sql, tuple(params))
+            return [_serialize_checkin(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    async def get_all_penalties_admin(
+        self,
+        include_demo: bool = False,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        if not include_demo:
+            where.append("p.tg_id > 0")
+        if status in ("pending", "completed"):
+            where.append("p.status = ?")
+            params.append(status)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        sql = f"""
+            SELECT p.*, u.username, u.name AS user_name, u.habit_name
+            FROM penalties p
+            LEFT JOIN users u ON u.tg_id = p.tg_id
+            {where_sql}
+            ORDER BY CASE WHEN p.status = 'pending' THEN 0 ELSE 1 END, p.id DESC
+            LIMIT ?
+        """
+        params.append(max(1, min(int(limit), 100000)))
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(sql, tuple(params))
+            return [dict(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
 
     async def seed_demo_data(self, tg_id: int) -> None:
         """Наполняет 20 дней реалистичной историей. Разрешено ТОЛЬКО для tg_id < 0 (демо-режим)."""

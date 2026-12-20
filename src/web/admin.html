@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#F6F4EF" />
+  <title>UnHabit — База владельца</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600&family=JetBrains+Mono:wght@500;600&family=Onest:wght@500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/admin.css" />
+</head>
+<body data-theme="light">
+  <!-- Экран входа -->
+  <section id="auth-screen" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand-row">
+        <span class="brand-icon" data-icon="leaf"></span>
+        <span class="brand-name">UnHabit</span>
+        <span class="brand-badge">База владельца</span>
+      </div>
+      <h1 class="auth-title">Вход в панель</h1>
+      <p class="auth-sub">Введите секретный ключ владельца (<code>ADMIN_TOKEN</code>) или откройте эту страницу через команду <code>/admin</code> в Telegram.</p>
+      <form id="auth-form" class="auth-form">
+        <label class="field-label" for="admin-token-input">Ключ владельца</label>
+        <div class="token-row">
+          <input id="admin-token-input" class="input mono" type="password" autocomplete="off" placeholder="Вставьте ADMIN_TOKEN" />
+          <button id="toggle-token-vis" type="button" class="btn btn-ghost btn-icon-sq" title="Показать/скрыть ключ">Показать</button>
+        </div>
+        <div id="auth-error" class="auth-error hidden"></div>
+        <button id="auth-submit" type="submit" class="btn btn-primary">Войти в базу</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Основная панель -->
+  <div id="admin-app" class="admin-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-row">
+          <span class="brand-icon" data-icon="leaf"></span>
+          <span class="brand-name">UnHabit</span>
+          <span class="brand-badge">Владелец</span>
+        </div>
+        <div id="db-sync-meta" class="sync-meta mono">owner_db.sqlite · синхронизируется…</div>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="demo-toggle" title="Включить или скрыть браузерные демо-аккаунты">
+          <input id="include-demo-cb" type="checkbox" />
+          <span>Демо-аккаунты</span>
+        </label>
+        <button id="btn-sync" type="button" class="btn btn-ghost btn-sm">
+          <span class="btn-ico" data-icon="refresh"></span>
+          <span>Обновить</span>
+        </button>
+        <button id="btn-dl-sqlite" type="button" class="btn btn-ghost btn-sm">
+          <span class="btn-ico" data-icon="download"></span>
+          <span>SQLite</span>
+        </button>
+        <button id="btn-dl-xlsx" type="button" class="btn btn-primary btn-sm">
+          <span class="btn-ico" data-icon="download"></span>
+          <span>Excel</span>
+        </button>
+        <button id="btn-theme" type="button" class="icon-btn" title="Переключить тему" aria-label="Тема"></button>
+        <button id="btn-logout" type="button" class="btn btn-ghost btn-sm hidden">Выйти</button>
+      </div>
+    </header>
+
+    <main class="admin-main">
+      <!-- KPI -->
+      <section class="kpi-grid" id="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Пользователи</div>
+          <div class="kpi-value" id="kpi-users">0</div>
+          <div class="kpi-sub" id="kpi-users-sub">прошли анкету: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Отметки</div>
+          <div class="kpi-value" id="kpi-checkins">0</div>
+          <div class="kpi-sub" id="kpi-checkins-sub">сегодня: 0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Устойчивость</div>
+          <div class="kpi-value" id="kpi-rate">0%</div>
+          <div class="kpi-sub" id="kpi-mood-sub">ср. настроение: —</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Активные задания</div>
+          <div class="kpi-value" id="kpi-penalties">0</div>
+          <div class="kpi-sub" id="kpi-db-size">база: —</div>
+        </div>
+      </section>
+
+      <!-- Вкладки -->
+      <nav class="tabs-bar" aria-label="Разделы базы">
+        <button type="button" class="tab-pill active" data-tab="users">Люди</button>
+        <button type="button" class="tab-pill" data-tab="checkins">Лента отметок</button>
+        <button type="button" class="tab-pill" data-tab="penalties">Наказания</button>
+        <button type="button" class="tab-pill" data-tab="analytics">Аналитика</button>
+      </nav>
+
+      <!-- Контент вкладок -->
+      <section id="tab-content"></section>
+    </main>
+  </div>
+
+  <!-- Выдвижная карточка человека -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true">
+    <aside id="drawer-panel" class="drawer-panel" role="dialog" aria-modal="true">
+      <div class="drawer-head">
+        <div>
+          <h2 id="drawer-title" class="drawer-title"></h2>
+          <div id="drawer-sub" class="muted-small mono"></div>
+        </div>
+        <button id="drawer-close" type="button" class="icon-btn" aria-label="Закрыть"></button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/icons.js"></script>
+  <script src="/static/admin.js"></script>
+</body>
+</html>

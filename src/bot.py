@@ -17,6 +17,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -34,6 +35,7 @@ from .content import (
     pick_daily_advice,
 )
 from .database import Database
+from .owner_db import OwnerDatabase, build_xlsx_bytes, enrich_users_with_stats
 from .stats import compute_stats, user_local_now, user_today
 
 logger = logging.getLogger("unhabit.bot")
@@ -117,13 +119,22 @@ def _days_word(n: int) -> str:
     return "дней"
 
 
-def create_bot_and_dispatcher(bot_token: str, webapp_url: str, db: Database) -> tuple[Bot, Dispatcher]:
+def create_bot_and_dispatcher(
+    bot_token: str,
+    webapp_url: str,
+    db: Database,
+    admin_tg_ids: tuple[int, ...] = (),
+    owner_db: OwnerDatabase | None = None,
+) -> tuple[Bot, Dispatcher]:
     bot = Bot(
         token=bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
     router = Router()
+
+    def _is_admin(tg_id: int | None) -> bool:
+        return bool(tg_id is not None and tg_id in admin_tg_ids)
 
     @router.message(CommandStart())
     async def cmd_start(message: Message, state: FSMContext) -> None:
@@ -608,6 +619,86 @@ def create_bot_and_dispatcher(bot_token: str, webapp_url: str, db: Database) -> 
         await callback.message.answer(  # type: ignore[union-attr]
             f"Ежедневные напоминания {'включены' if new_val else 'выключены'}."
         )
+
+    # --- Скрытая команда /admin для владельца ---
+    async def _send_admin_summary(target_msg: Message) -> None:
+        users = await db.get_all_users(include_demo=False)
+        checkins = await db.get_all_checkins_admin(include_demo=False, limit=100000)
+        penalties = await db.get_all_penalties_admin(include_demo=False, limit=100000)
+        today_str = user_today(3)
+
+        onboarded = sum(1 for u in users if u.get("onboarded"))
+        today_cnt = len({c["tg_id"] for c in checkins if c["date"] == today_str})
+        clean_cnt = sum(1 for c in checkins if c["status"] == "clean")
+        clean_rate = round((clean_cnt / len(checkins)) * 100) if checkins else 0
+        pending_cnt = sum(1 for p in penalties if p["status"] == "pending")
+
+        lines = [
+            "<b>База владельца UnHabit</b>",
+            f"Людей: <b>{len(users)}</b> (прошли анкету: {onboarded})",
+            f"Отметок: <b>{len(checkins)}</b> · Сегодня: {today_cnt}",
+            f"Устойчивость: <b>{clean_rate}%</b> · Активных заданий: {pending_cnt}",
+        ]
+        if checkins:
+            lines.append("\n<b>Последние отметки:</b>")
+            for c in checkins[:5]:
+                who = html.escape(c.get("user_name") or c.get("username") or str(c["tg_id"]))
+                st = "✅" if c["status"] == "clean" else "⚠️"
+                note = (c.get("note") or "").strip()
+                note_part = f" — «{html.escape(note[:45])}{'…' if len(note) > 45 else ''}»" if note else ""
+                lines.append(f"• {c['date']} · <b>{who}</b> {st} {c['mood']}/5{note_part}")
+        else:
+            lines.append("\nОтметок пока нет.")
+
+        admin_url = f"{webapp_url}/admin"
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        if admin_url.startswith("https://"):
+            kb_rows.append([InlineKeyboardButton(text="Открыть базу владельца", web_app=WebAppInfo(url=admin_url))])
+        kb_rows.append(
+            [
+                InlineKeyboardButton(text="Скачать .sqlite", callback_data="admin:dl_sqlite"),
+                InlineKeyboardButton(text="Скачать Excel", callback_data="admin:dl_xlsx"),
+            ]
+        )
+        kb_rows.append([InlineKeyboardButton(text="Обновить сводку", callback_data="admin:refresh")])
+        await target_msg.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+
+    @router.message(Command("admin"))
+    async def cmd_admin(message: Message) -> None:
+        if not message.from_user or not _is_admin(message.from_user.id):
+            await message.answer("Эта команда доступна только владельцу бота.")
+            return
+        await _send_admin_summary(message)
+
+    @router.callback_query(F.data.startswith("admin:"))
+    async def cb_admin_action(callback: CallbackQuery) -> None:
+        if not _is_admin(callback.from_user.id):
+            await callback.answer("Доступ только для владельца", show_alert=True)
+            return
+        action = (callback.data or "").split(":", 1)[1]
+        if action == "refresh":
+            await callback.answer("Обновляю…")
+            await _send_admin_summary(callback.message)  # type: ignore[arg-type]
+        elif action == "dl_sqlite":
+            if owner_db is None:
+                await callback.answer("Отдельная БД не подключена", show_alert=True)
+                return
+            await callback.answer("Готовлю файл базы…")
+            await owner_db.sync_from_main(db)
+            raw = owner_db.owner_db_path.read_bytes()
+            doc = BufferedInputFile(raw, filename="unhabit-owner-db.sqlite")
+            await callback.message.answer_document(doc, caption="Отдельная база владельца (SQLite)")  # type: ignore[union-attr]
+        elif action == "dl_xlsx":
+            await callback.answer("Собираю Excel…")
+            if owner_db is not None:
+                await owner_db.sync_from_main(db)
+            users = await db.get_all_users(include_demo=False)
+            checkins = await db.get_all_checkins_admin(include_demo=False, limit=100000)
+            penalties = await db.get_all_penalties_admin(include_demo=False, limit=100000)
+            enriched = enrich_users_with_stats(users, checkins, penalties)
+            raw = build_xlsx_bytes(enriched, checkins, penalties)
+            doc = BufferedInputFile(raw, filename="unhabit-owner-report.xlsx")
+            await callback.message.answer_document(doc, caption="Отчёт владельца (Люди, Отметки, Наказания)")  # type: ignore[union-attr]
 
     dp.include_router(router)
     return bot, dp

@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import calendar
 import re
+from collections import Counter
 from datetime import date, timedelta
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .auth import AuthError, AuthUser, resolve_auth_user
+from .auth import AdminActor, AuthError, AuthUser, resolve_auth_user, verify_admin_access
 from .config import Settings
 from .content import (
     ADVICE_CATEGORIES,
@@ -29,6 +30,12 @@ from .content import (
     pick_daily_advice,
 )
 from .database import Database
+from .owner_db import (
+    OwnerDatabase,
+    build_csv_bytes,
+    build_xlsx_bytes,
+    enrich_users_with_stats,
+)
 from .stats import compute_month_summary, compute_stats, user_today
 
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -106,8 +113,32 @@ def _validate_checkin_date(raw_date: str | None, today_str: str) -> str:
     return target.isoformat()
 
 
-def create_app(settings: Settings, db: Database) -> FastAPI:
+def create_app(
+    settings: Settings,
+    db: Database,
+    owner_db: OwnerDatabase | None = None,
+) -> FastAPI:
     app = FastAPI(title="UnHabit API", version="1.0.0", docs_url=None, redoc_url=None)
+    owner_database = owner_db or OwnerDatabase(settings.owner_db_path)
+    if not db.has_on_real_change():
+        db.set_on_real_change(lambda: owner_database.sync_from_main(db))  # type: ignore[arg-type,return-value]
+
+    async def get_admin(
+        x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ) -> AdminActor:
+        try:
+            return verify_admin_access(
+                init_data=x_telegram_init_data,
+                admin_token_header=x_admin_token,
+                bot_token=settings.bot_token,
+                admin_tg_ids=settings.admin_tg_ids,
+                admin_token=settings.admin_token,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     async def get_auth_user(
         x_telegram_init_data: str | None = Header(default=None, alias="X-Telegram-Init-Data"),
@@ -411,10 +442,208 @@ def create_app(settings: Settings, db: Database) -> FastAPI:
         await db.reset_user_progress(auth_user.tg_id, full_reset=payload.full_reset)
         return await _build_bootstrap(auth_user)
 
+    # --- База данных и панель владельца (/admin) ---
+    @app.get("/api/admin/overview")
+    async def api_admin_overview(
+        include_demo: bool = Query(default=False),
+        actor: AdminActor = Depends(get_admin),
+    ) -> dict[str, Any]:
+        users = await db.get_all_users(include_demo=include_demo)
+        checkins = await db.get_all_checkins_admin(include_demo=include_demo, limit=100000)
+        penalties = await db.get_all_penalties_admin(include_demo=include_demo, limit=100000)
+        today_str = user_today(3)
+
+        total_clean = sum(1 for c in checkins if c["status"] == "clean")
+        total_relapses = sum(1 for c in checkins if c["status"] == "relapse")
+        total_ci = len(checkins)
+        clean_rate = round((total_clean / total_ci) * 100) if total_ci > 0 else 0
+        moods = [int(c["mood"]) for c in checkins if c.get("mood") in (1, 2, 3, 4, 5)]
+        avg_mood = round(sum(moods) / len(moods), 1) if moods else None
+        active_today = len({c["tg_id"] for c in checkins if c["date"] == today_str})
+        pending_count = sum(1 for p in penalties if p["status"] == "pending")
+
+        habits_counter: Counter[str] = Counter()
+        for u in users:
+            hname = (u.get("habit_name") or "").strip() or "Не указана"
+            habits_counter[hname] += 1
+
+        trig_counter: Counter[str] = Counter()
+        for c in checkins:
+            trig = (c.get("trigger") or "").strip()
+            if trig and c["status"] == "relapse":
+                trig_counter[trig] += 1
+
+        file_info = owner_database.get_file_info()
+        return {
+            "actor": {"via": actor.via, "tg_id": actor.tg_id, "username": actor.username},
+            "today": today_str,
+            "kpis": {
+                "total_users": len(users),
+                "onboarded_users": sum(1 for u in users if u.get("onboarded")),
+                "active_today": active_today,
+                "total_checkins": total_ci,
+                "total_clean": total_clean,
+                "total_relapses": total_relapses,
+                "clean_rate": clean_rate,
+                "avg_mood": avg_mood,
+                "pending_penalties": pending_count,
+            },
+            "owner_db": file_info,
+            "habits_breakdown": [
+                {"name": name, "count": cnt} for name, cnt in habits_counter.most_common(8)
+            ],
+            "top_triggers": [
+                {"name": name, "count": cnt} for name, cnt in trig_counter.most_common(6)
+            ],
+            "recent_checkins": checkins[:15],
+        }
+
+    @app.get("/api/admin/users")
+    async def api_admin_users(
+        search: str = Query(default=""),
+        filter: str = Query(default="all"),
+        include_demo: bool = Query(default=False),
+        _actor: AdminActor = Depends(get_admin),
+    ) -> dict[str, Any]:
+        users = await db.get_all_users(include_demo=include_demo)
+        checkins = await db.get_all_checkins_admin(include_demo=include_demo, limit=100000)
+        penalties = await db.get_all_penalties_admin(include_demo=include_demo, limit=100000)
+        enriched = enrich_users_with_stats(users, checkins, penalties)
+
+        q = search.strip().lower()
+        if q:
+            enriched = [
+                u
+                for u in enriched
+                if q in str(u.get("name") or "").lower()
+                or q in str(u.get("username") or "").lower()
+                or q in str(u.get("habit_name") or "").lower()
+                or q in str(u["tg_id"])
+            ]
+
+        if filter == "onboarded":
+            enriched = [u for u in enriched if u.get("onboarded")]
+        elif filter == "pending_penalty":
+            enriched = [u for u in enriched if int(u.get("active_penalties") or 0) > 0]
+        elif filter == "has_relapses":
+            enriched = [u for u in enriched if int(u.get("total_relapses") or 0) > 0]
+
+        return {"users": enriched, "total": len(enriched)}
+
+    @app.get("/api/admin/users/{tg_id}")
+    async def api_admin_user_detail(
+        tg_id: int,
+        _actor: AdminActor = Depends(get_admin),
+    ) -> dict[str, Any]:
+        user = await db.get_user(tg_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+        checkins = await db.get_checkins(tg_id)
+        penalties = await db.get_all_penalties(tg_id)
+        tz = int(user.get("tz_offset") if user.get("tz_offset") is not None else 3)
+        stats = compute_stats(checkins, user_today(tz))
+        return {
+            "user": {**user, "is_demo": tg_id < 0},
+            "stats": stats,
+            "checkins": list(reversed(checkins)),
+            "penalties": penalties,
+        }
+
+    @app.get("/api/admin/checkins")
+    async def api_admin_checkins(
+        tg_id: int | None = Query(default=None),
+        status: str = Query(default="all"),
+        date_from: str | None = Query(default=None),
+        date_to: str | None = Query(default=None),
+        q: str = Query(default=""),
+        include_demo: bool = Query(default=False),
+        limit: int = Query(default=150, ge=1, le=2000),
+        _actor: AdminActor = Depends(get_admin),
+    ) -> dict[str, Any]:
+        items = await db.get_all_checkins_admin(
+            include_demo=include_demo,
+            tg_id=tg_id,
+            status=status if status in ("clean", "relapse") else None,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            q=q,
+            limit=limit,
+        )
+        return {"checkins": items, "total": len(items)}
+
+    @app.get("/api/admin/penalties")
+    async def api_admin_penalties(
+        status: str = Query(default="all"),
+        include_demo: bool = Query(default=False),
+        limit: int = Query(default=200, ge=1, le=2000),
+        _actor: AdminActor = Depends(get_admin),
+    ) -> dict[str, Any]:
+        items = await db.get_all_penalties_admin(
+            include_demo=include_demo,
+            status=status if status in ("pending", "completed") else None,
+            limit=limit,
+        )
+        return {"penalties": items, "total": len(items)}
+
+    @app.post("/api/admin/sync")
+    async def api_admin_sync(_actor: AdminActor = Depends(get_admin)) -> dict[str, Any]:
+        info = await owner_database.sync_from_main(db)
+        return {"ok": True, "owner_db": info}
+
+    @app.get("/api/admin/export/sqlite")
+    async def api_admin_export_sqlite(_actor: AdminActor = Depends(get_admin)) -> FileResponse:
+        await owner_database.sync_from_main(db)
+        return FileResponse(
+            path=owner_database.owner_db_path,
+            media_type="application/x-sqlite3",
+            filename="unhabit-owner-db.sqlite",
+        )
+
+    @app.get("/api/admin/export/xlsx")
+    async def api_admin_export_xlsx(
+        include_demo: bool = Query(default=False),
+        _actor: AdminActor = Depends(get_admin),
+    ) -> Response:
+        await owner_database.sync_from_main(db)
+        users = await db.get_all_users(include_demo=include_demo)
+        checkins = await db.get_all_checkins_admin(include_demo=include_demo, limit=100000)
+        penalties = await db.get_all_penalties_admin(include_demo=include_demo, limit=100000)
+        enriched = enrich_users_with_stats(users, checkins, penalties)
+        raw = build_xlsx_bytes(enriched, checkins, penalties)
+        return Response(
+            content=raw,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="unhabit-owner-report.xlsx"'},
+        )
+
+    @app.get("/api/admin/export/csv")
+    async def api_admin_export_csv(
+        table: Literal["users", "checkins", "penalties"] = Query(default="checkins"),
+        include_demo: bool = Query(default=False),
+        _actor: AdminActor = Depends(get_admin),
+    ) -> Response:
+        users = await db.get_all_users(include_demo=include_demo)
+        checkins = await db.get_all_checkins_admin(include_demo=include_demo, limit=100000)
+        penalties = await db.get_all_penalties_admin(include_demo=include_demo, limit=100000)
+        enriched = enrich_users_with_stats(users, checkins, penalties)
+        raw = build_csv_bytes(table, enriched, checkins, penalties)
+        return Response(
+            content=raw,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="unhabit-{table}.csv"'},
+        )
+
     # Статика фронтенда
     static_dir = settings.web_dir
     if static_dir.exists():
         app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+    @app.get("/admin")
+    async def admin_page() -> FileResponse:
+        admin_path = settings.web_dir / "admin.html"
+        if not admin_path.exists():
+            raise HTTPException(status_code=404, detail="admin.html не найден")
+        return FileResponse(admin_path)
 
     @app.get("/")
     async def index() -> FileResponse:

@@ -20,6 +20,13 @@ class AuthUser:
     is_demo: bool = False
 
 
+@dataclass(frozen=True)
+class AdminActor:
+    via: str  # "token" | "telegram"
+    tg_id: int | None = None
+    username: str = ""
+
+
 class AuthError(ValueError):
     """Ошибка проверки Telegram initData."""
 
@@ -111,3 +118,25 @@ def resolve_auth_user(
         return make_demo_user(demo_session)
 
     raise AuthError("Приложение должно быть открыто внутри Telegram")
+
+
+def verify_admin_access(
+    init_data: str | None,
+    admin_token_header: str | None,
+    bot_token: str,
+    admin_tg_ids: tuple[int, ...],
+    admin_token: str,
+) -> AdminActor:
+    """Проверяет доступ владельца по X-Admin-Token или по подписанному Telegram initData."""
+    if admin_token and admin_token_header and admin_token_header.strip():
+        if hmac.compare_digest(admin_token_header.strip(), admin_token):
+            return AdminActor(via="token")
+        raise AuthError("Неверный ключ владельца")
+
+    if init_data and init_data.strip():
+        tg_user = verify_telegram_init_data(init_data.strip(), bot_token)
+        if tg_user.tg_id in admin_tg_ids:
+            return AdminActor(via="telegram", tg_id=tg_user.tg_id, username=tg_user.username)
+        raise PermissionError("Доступ только для владельца")
+
+    raise AuthError("Требуется ключ владельца или вход из Telegram")

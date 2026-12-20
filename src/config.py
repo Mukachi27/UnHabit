@@ -18,6 +18,21 @@ def _to_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
+    if not value:
+        return ()
+    result: list[int] = []
+    for part in value.split(","):
+        clean = part.strip()
+        if not clean:
+            continue
+        try:
+            result.append(int(clean))
+        except ValueError:
+            continue
+    return tuple(result)
+
+
 @dataclass(frozen=True)
 class Settings:
     bot_token: str
@@ -27,6 +42,9 @@ class Settings:
     db_path: Path
     allow_browser_demo: bool
     web_dir: Path
+    owner_db_path: Path = BASE_DIR / "data" / "owner_db.sqlite"
+    admin_tg_ids: tuple[int, ...] = ()
+    admin_token: str = ""
 
 
 def get_settings() -> Settings:
@@ -34,6 +52,11 @@ def get_settings() -> Settings:
     db_path = Path(raw_db)
     if not db_path.is_absolute():
         db_path = (BASE_DIR / db_path).resolve()
+
+    raw_owner_db = os.getenv("OWNER_DB_PATH", str(BASE_DIR / "data" / "owner_db.sqlite"))
+    owner_db_path = Path(raw_owner_db)
+    if not owner_db_path.is_absolute():
+        owner_db_path = (BASE_DIR / owner_db_path).resolve()
 
     return Settings(
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
@@ -43,4 +66,7 @@ def get_settings() -> Settings:
         db_path=db_path,
         allow_browser_demo=_to_bool(os.getenv("ALLOW_BROWSER_DEMO"), default=True),
         web_dir=Path(__file__).resolve().parent / "web",
+        owner_db_path=owner_db_path,
+        admin_tg_ids=_parse_int_tuple(os.getenv("ADMIN_TG_IDS")),
+        admin_token=os.getenv("ADMIN_TOKEN", "").strip(),
     )
